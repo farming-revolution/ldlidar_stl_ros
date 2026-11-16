@@ -130,18 +130,24 @@ void  ToLaserscanMessagePublish(ldlidar::Points2D& src, double lidar_spin_freq,
     LaserScanSetting& setting, ros::Publisher& lidarpub) {
   float angle_min, angle_max, range_min, range_max, angle_increment;
 
-  if (src.size() < 2) {
+  if (src.size() < 2 || lidar_spin_freq <= 0) {
     return;
   }
-  // the points are sorted by their system clock stamp, taken when their serial packet arrived
+  // the points are sorted by their system clock stamp, taken when their serial packet arrived.
+  // the frame starts at the first point below 20 deg, so the first and last points can miss
+  // beam 0 by a few degrees. extrapolate along the revolution to the beam 0 angle
+  const double revolution_period = 1.0 / lidar_spin_freq;
   ros::Time first_point_time;
   first_point_time.fromNSec(src.front().stamp);
   ros::Time last_point_time;
   last_point_time.fromNSec(src.back().stamp);
-  const float scan_time = static_cast<float>((last_point_time - first_point_time).toSec());
-  // the header stamp is the time of beam 0. counterclockwise reverses the beam order,
-  // so beam 0 is the last measured point and the beam times count backwards
-  const ros::Time start_scan_time = setting.laser_scan_dir ? last_point_time : first_point_time;
+  const float scan_time = static_cast<float>(revolution_period);
+  // the header stamp is the time of beam 0. clockwise beam 0 is at 0 deg, measured first.
+  // counterclockwise reverses the beam order, so beam 0 is at 360 deg, measured last,
+  // and the beam times count backwards
+  const ros::Time start_scan_time = setting.laser_scan_dir
+      ? last_point_time + ros::Duration((360.0 - src.back().angle) / 360.0 * revolution_period)
+      : first_point_time - ros::Duration(src.front().angle / 360.0 * revolution_period);
   const float time_direction = setting.laser_scan_dir ? -1.f : 1.f;
 
   // Adjust the parameters according to the demand
