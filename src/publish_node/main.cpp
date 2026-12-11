@@ -92,7 +92,9 @@ int main(int argc, char **argv) {
   ros::Publisher lidar_pub = 
       nh.advertise<sensor_msgs::LaserScan>(topic_name, 10);  // create a ROS topic
   
-  ros::Rate r(10); //10hz
+  // poll well above the 10 Hz spin rate, so a finished frame is published within 10 ms and never
+  // overwritten by the next one before it was read
+  ros::Rate r(100);
   ldlidar::Points2D laser_scan_points;
   double lidar_scan_freq;
   ROS_INFO("Publish topic message:ldlidar scan data .");
@@ -105,7 +107,7 @@ int main(int argc, char **argv) {
         ToLaserscanMessagePublish(laser_scan_points, lidar_scan_freq, setting, lidar_pub);
         break;
       case ldlidar::LidarStatus::DATA_TIME_OUT:
-        ROS_ERROR("get ldlidar data is time out, please check your lidar device.");
+        ROS_ERROR_THROTTLE(1.0, "get ldlidar data is time out, please check your lidar device.");
         break;
       case ldlidar::LidarStatus::DATA_WAIT:
         break;
@@ -127,19 +129,26 @@ int main(int argc, char **argv) {
 void  ToLaserscanMessagePublish(ldlidar::Points2D& src, double lidar_spin_freq, 
     LaserScanSetting& setting, ros::Publisher& lidarpub) {
   float angle_min, angle_max, range_min, range_max, angle_increment;
-  float scan_time;
-  ros::Time start_scan_time;
-  static ros::Time end_scan_time;
-  static bool first_scan = true;
 
-  start_scan_time = ros::Time::now();
-  scan_time = (start_scan_time - end_scan_time).toSec();
-
-  if (first_scan) {
-    first_scan = false;
-    end_scan_time = start_scan_time;
+  if (src.size() < 2 || lidar_spin_freq <= 0) {
     return;
   }
+  // the points are sorted by their system clock stamp, taken when their serial packet arrived.
+  // the frame starts at the first point below 20 deg, so the first and last points can miss
+  // beam 0 by a few degrees. extrapolate along the revolution to the beam 0 angle
+  const double revolution_period = 1.0 / lidar_spin_freq;
+  ros::Time first_point_time;
+  first_point_time.fromNSec(src.front().stamp);
+  ros::Time last_point_time;
+  last_point_time.fromNSec(src.back().stamp);
+  const float scan_time = static_cast<float>(revolution_period);
+  // the header stamp is the time of beam 0. clockwise beam 0 is at 0 deg, measured first.
+  // counterclockwise reverses the beam order, so beam 0 is at 360 deg, measured last,
+  // and the beam times count backwards
+  const ros::Time start_scan_time = setting.laser_scan_dir
+      ? last_point_time + ros::Duration((360.0 - src.back().angle) / 360.0 * revolution_period)
+      : first_point_time - ros::Duration(src.front().angle / 360.0 * revolution_period);
+  const float time_direction = setting.laser_scan_dir ? -1.f : 1.f;
 
   // Adjust the parameters according to the demand
   angle_min = 0;
@@ -150,79 +159,72 @@ void  ToLaserscanMessagePublish(ldlidar::Points2D& src, double lidar_spin_freq,
   angle_increment = (angle_max - angle_min) / (float)(beam_size -1);
 
   // Calculate the number of scanning points
-  if (lidar_spin_freq > 0) {
-    sensor_msgs::LaserScan output;
-    output.header.stamp = start_scan_time;
-    output.header.frame_id = setting.frame_id;
-    output.angle_min = remainder(angle_min + M_PI, 2.*M_PI);
-    output.angle_max = remainder(angle_max + M_PI, 2.*M_PI);
-    output.range_min = range_min;
-    output.range_max = range_max;
-    output.angle_increment = angle_increment;
-    if (beam_size <= 1) {
-      output.time_increment = 0;
-    } else {
-      output.time_increment = scan_time / (float)(beam_size - 1);
+  sensor_msgs::LaserScan output;
+  output.header.stamp = start_scan_time;
+  output.header.frame_id = setting.frame_id;
+  output.angle_min = angle_min - M_PI;
+  output.angle_max = angle_max - M_PI;
+  output.range_min = range_min;
+  output.range_max = range_max;
+  output.angle_increment = angle_increment;
+  output.time_increment = time_direction * scan_time / (float)(beam_size - 1);
+  output.scan_time = scan_time;
+  // First fill all the data with Nan
+  output.ranges.assign(beam_size, std::numeric_limits<float>::quiet_NaN());
+  output.intensities.assign(beam_size, std::numeric_limits<float>::quiet_NaN());
+
+  for (auto point : src) {
+    float range = point.distance / 1000.f;  // distance unit transform to meters
+    float intensity = point.intensity;      // laser receive intensity 
+    float dir_angle = point.angle;
+
+    if ((point.distance == 0) && (point.intensity == 0)) { // filter is handled to  0, Nan will be assigned variable.
+      range = std::numeric_limits<float>::quiet_NaN(); 
+      intensity = std::numeric_limits<float>::quiet_NaN();
     }
-    output.scan_time = scan_time;
-    // First fill all the data with Nan
-    output.ranges.assign(beam_size, std::numeric_limits<float>::quiet_NaN());
-    output.intensities.assign(beam_size, std::numeric_limits<float>::quiet_NaN());
 
-    for (auto point : src) {
-      float range = point.distance / 1000.f;  // distance unit transform to meters
-      float intensity = point.intensity;      // laser receive intensity 
-      float dir_angle = point.angle;
-
-      if ((point.distance == 0) && (point.intensity == 0)) { // filter is handled to  0, Nan will be assigned variable.
-        range = std::numeric_limits<float>::quiet_NaN(); 
+    if (setting.enable_angle_crop_func) { // Angle crop setting, Mask data within the set angle range
+      if ((dir_angle >= setting.angle_crop_min) && (dir_angle <= setting.angle_crop_max)) {
+        range = std::numeric_limits<float>::quiet_NaN();
         intensity = std::numeric_limits<float>::quiet_NaN();
       }
+    }
 
-      if (setting.enable_angle_crop_func) { // Angle crop setting, Mask data within the set angle range
-        if ((dir_angle >= setting.angle_crop_min) && (dir_angle <= setting.angle_crop_max)) {
-          range = std::numeric_limits<float>::quiet_NaN();
-          intensity = std::numeric_limits<float>::quiet_NaN();
-        }
+    float angle = ANGLE_TO_RADIAN(dir_angle); // Lidar angle unit form degree transform to radian
+    int index = static_cast<int>(ceil((angle - angle_min) / angle_increment));
+    if (index < beam_size) {
+      if (index < 0) {
+        ROS_ERROR("[ldrobot] error index: %d, beam_size: %d, angle: %f, angle_min: %f, angle_increment: %f", 
+            index, beam_size, angle, angle_min, angle_increment);
       }
 
-      float angle = ANGLE_TO_RADIAN(dir_angle); // Lidar angle unit form degree transform to radian
-      int index = static_cast<int>(ceil((angle - angle_min) / angle_increment));
-      if (index < beam_size) {
-        if (index < 0) {
-          ROS_ERROR("[ldrobot] error index: %d, beam_size: %d, angle: %f, angle_min: %f, angle_increment: %f", 
-              index, beam_size, angle, angle_min, angle_increment);
-        }
-
-        if (setting.laser_scan_dir) {
-          int index_anticlockwise = beam_size - index - 1;
-          // If the current content is Nan, it is assigned directly
-          if (std::isnan(output.ranges[index_anticlockwise])) {
-            output.ranges[index_anticlockwise] = range;
-          } else { // Otherwise, only when the distance is less than the current
-                    //   value, it can be re assigned
-            if (range < output.ranges[index_anticlockwise]) {
-                output.ranges[index_anticlockwise] = range;
-            }
-          }
-          output.intensities[index_anticlockwise] = intensity;
-        } else {
-          // If the current content is Nan, it is assigned directly
-          if (std::isnan(output.ranges[index])) {
-            output.ranges[index] = range;
-          } else { // Otherwise, only when the distance is less than the current
+      if (setting.laser_scan_dir) {
+        int index_anticlockwise = beam_size - index - 1;
+        // If the current content is Nan, it is assigned directly
+        if (std::isnan(output.ranges[index_anticlockwise])) {
+          output.ranges[index_anticlockwise] = range;
+        } else { // Otherwise, only when the distance is less than the current
                   //   value, it can be re assigned
-            if (range < output.ranges[index]) {
-              output.ranges[index] = range;
-            }
+          if (range < output.ranges[index_anticlockwise]) {
+              output.ranges[index_anticlockwise] = range;
           }
-          output.intensities[index] = intensity;
         }
+        output.intensities[index_anticlockwise] = intensity;
+      } else {
+        // If the current content is Nan, it is assigned directly
+        if (std::isnan(output.ranges[index])) {
+          output.ranges[index] = range;
+        } else { // Otherwise, only when the distance is less than the current
+                //   value, it can be re assigned
+          if (range < output.ranges[index]) {
+            output.ranges[index] = range;
+          }
+        }
+        output.intensities[index] = intensity;
       }
     }
-    lidarpub.publish(output);
-    end_scan_time = start_scan_time;
-  } 
+  }
+  lidarpub.publish(output);
 }
 
 uint64_t GetSystemTimeStamp(void) {
